@@ -111,6 +111,8 @@ public final class XContentBuilder implements Closeable, Flushable {
 
     private static final Map<Class<?>, Writer> WRITERS;
     private static final boolean STRING_WRITER_FAST_PATH;
+    /** True if no registered writer is keyed by a Map or Iterable class, so WRITERS.get can never hit for those values. */
+    private static final boolean COLLECTION_WRITER_FAST_PATH;
     private static final Map<Class<?>, HumanReadableTransformer> HUMAN_READABLE_TRANSFORMERS;
     private static final Map<Class<?>, Function<Object, Object>> DATE_TRANSFORMERS;
     private static final LongFunction<String> UNIX_EPOCH_MILLIS_FORMATTER;
@@ -178,6 +180,20 @@ public final class XContentBuilder implements Closeable, Flushable {
         DATE_TRANSFORMERS = Map.copyOf(dateTransformers);
         UNIX_EPOCH_MILLIS_FORMATTER = unixEpochMillisFormatter;
         STRING_WRITER_FAST_PATH = (originalStringWriter == writers.get(String.class));
+        COLLECTION_WRITER_FAST_PATH = hasNoMapOrIterableWriter(writers);
+    }
+
+    /**
+     * WRITERS is looked up by exact class, so a Map or Iterable value can only match a writer if some key is itself a Map or Iterable
+     * type. When that is not the case (the normal case), unknownValue can skip the lookup, which always misses for those values.
+     */
+    private static boolean hasNoMapOrIterableWriter(Map<Class<?>, Writer> writers) {
+        for (Class<?> type : writers.keySet()) {
+            if (Map.class.isAssignableFrom(type) || Iterable.class.isAssignableFrom(type)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @FunctionalInterface
@@ -1006,6 +1022,19 @@ public final class XContentBuilder implements Closeable, Flushable {
         if (STRING_WRITER_FAST_PATH && value instanceof String s) {
             this.value(s);
             return;
+        }
+        if (COLLECTION_WRITER_FAST_PATH) {
+            // Exact class checks (no interface instanceof, and Path is never matched). Anything else falls through to the general chain.
+            final Class<?> type = value.getClass();
+            if (type == HashMap.class || type == LinkedHashMap.class || type == IMMUTABLE_MAP_1 || type == IMMUTABLE_MAP_N) {
+                @SuppressWarnings("unchecked")
+                final Map<String, ?> valueMap = (Map<String, ?>) value;
+                map(valueMap, ensureNoSelfReferences, true);
+                return;
+            } else if (type == ArrayList.class || type == IMMUTABLE_LIST_N || type == IMMUTABLE_LIST_12 || type == ARRAYS_AS_LIST) {
+                value((Iterable<?>) value, ensureNoSelfReferences);
+                return;
+            }
         }
         Writer writer = WRITERS.get(value.getClass());
         if (writer != null) {
