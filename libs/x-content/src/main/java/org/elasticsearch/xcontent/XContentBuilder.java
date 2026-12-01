@@ -110,6 +110,7 @@ public final class XContentBuilder implements Closeable, Flushable {
     }
 
     private static final Map<Class<?>, Writer> WRITERS;
+    private static final boolean STRING_WRITER_FAST_PATH;
     private static final Map<Class<?>, HumanReadableTransformer> HUMAN_READABLE_TRANSFORMERS;
     private static final Map<Class<?>, Function<Object, Object>> DATE_TRANSFORMERS;
     private static final LongFunction<String> UNIX_EPOCH_MILLIS_FORMATTER;
@@ -140,6 +141,8 @@ public final class XContentBuilder implements Closeable, Flushable {
         writers.put(GregorianCalendar.class, XContentBuilder::timestampValue);
         writers.put(BigInteger.class, (b, v) -> b.value((BigInteger) v));
         writers.put(BigDecimal.class, (b, v) -> b.value((BigDecimal) v));
+
+        final var originalStringWriter = writers.get(String.class);
 
         Map<Class<?>, HumanReadableTransformer> humanReadableTransformer = new HashMap<>();
         Map<Class<?>, Function<Object, Object>> dateTransformers = new HashMap<>();
@@ -174,6 +177,7 @@ public final class XContentBuilder implements Closeable, Flushable {
         HUMAN_READABLE_TRANSFORMERS = Map.copyOf(humanReadableTransformer);
         DATE_TRANSFORMERS = Map.copyOf(dateTransformers);
         UNIX_EPOCH_MILLIS_FORMATTER = unixEpochMillisFormatter;
+        STRING_WRITER_FAST_PATH = (originalStringWriter == writers.get(String.class));
     }
 
     @FunctionalInterface
@@ -997,6 +1001,10 @@ public final class XContentBuilder implements Closeable, Flushable {
     private void unknownValue(Object value, boolean ensureNoSelfReferences) throws IOException {
         if (value == null) {
             nullValue();
+            return;
+        }
+        if (STRING_WRITER_FAST_PATH && value instanceof String s) {
+            this.value(s);
             return;
         }
         Writer writer = WRITERS.get(value.getClass());
