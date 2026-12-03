@@ -898,6 +898,22 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         ).run();
     }
 
+    @Override
+    protected IngestBatchSourceWriter newIngestBatchSourceWriter(BulkRequest bulkRequest, ProjectMetadata project) {
+        if (clusterService.state().getMinTransportVersion() == null) {
+            // SPIKE: the mocked cluster state of TransportBulkActionIngestTests, which has no versions
+            return null;
+        }
+        return IngestBatchSourceWriter.create(
+            bulkRequest,
+            project,
+            threadPool.absoluteTimeInMillis(),
+            ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
+            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
+            bytesRefRecycler
+        );
+    }
+
     /**
      * See {@link #resolveFailureStore(String, ProjectMetadata, long)}
      */

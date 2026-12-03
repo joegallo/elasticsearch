@@ -37,6 +37,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Assertions;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -377,60 +378,97 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
         Executor executor,
         ProjectMetadata metadata,
         IngestExpansionAccounting expansionAccounting,
-        ActionListener<BulkResponse> listener
+        ActionListener<BulkResponse> originalListener
     ) {
+        // SPIKE: encodes the documents into batches as their pipelines finish, when the bulk can end up as one of only rows
+        final IngestBatchSourceWriter batchWriter = newIngestBatchSourceWriter(original, metadata);
+        final ActionListener<BulkResponse> listener = batchWriter == null
+            ? originalListener
+            : ActionListener.runBefore(originalListener, batchWriter::close);
         final long ingestStartTimeInNanos = relativeTimeNanos();
         final BulkRequestModifier bulkRequestModifier = new BulkRequestModifier(original);
         final Thread originalThread = Thread.currentThread();
         // Held until every document finished its pipeline, which is when the ingest service completes its listener successfully. That
         // also holds when it fails early with documents still in their pipelines, in which case it completes the listener later again.
         expansionAccounting.incRef();
-        getIngestService(original).executeBulkRequest(
-            metadata.id(),
-            original.numberOfActions(),
-            () -> bulkRequestModifier,
-            bulkRequestModifier::markItemAsDropped,
-            (indexName) -> resolveFailureStore(indexName, metadata, threadPool.absoluteTimeInMillis()),
-            bulkRequestModifier::markItemForFailureStore,
-            bulkRequestModifier::markItemAsFailed,
-            expansionAccounting,
-            releasingOnSuccess(expansionAccounting, listener.delegateFailureAndWrap((l, unused) -> {
-                long ingestTookInMillis = TimeUnit.NANOSECONDS.toMillis(relativeTimeNanos() - ingestStartTimeInNanos);
-                BulkRequest bulkRequest = bulkRequestModifier.getBulkRequest();
-                ActionListener<BulkResponse> actionListener = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
-                if (bulkRequest.requests().isEmpty()) {
-                    // at this stage, the transport bulk action can't deal with a bulk request with no requests,
-                    // so we stop and send an empty response back to the client.
-                    // (this will happen if pre-processing all items in the bulk failed)
-                    actionListener.onResponse(new BulkResponse(new BulkItemResponse[0], 0));
-                } else {
-                    ActionRunnable<BulkResponse> runnable = new ActionRunnable<>(actionListener) {
-                        @Override
-                        protected void doRun() throws IOException {
-                            applyPipelinesAndDoInternalExecute(task, bulkRequest, executor, actionListener, true, expansionAccounting);
-                        }
-
-                        @Override
-                        public boolean isForceExecution() {
-                            // If we fork back to a coordination thread we **not** should fail, because tp queue is full.
-                            // (Otherwise the work done during ingest will be lost)
-                            // It is okay to force execution here. Throttling of write requests happens prior to
-                            // ingest when a node receives a bulk request.
-                            return true;
-                        }
-                    };
-                    // If a processor went async and returned a response on a different thread then
-                    // before we continue the bulk request we should fork back on a coordination thread. Otherwise it is fine to perform
-                    // coordination steps on the write thread
-                    if (originalThread == Thread.currentThread()) {
-                        runnable.run();
-                    } else {
-                        executor.execute(runnable);
+        final ActionListener<Void> ingestListener = releasingOnSuccess(expansionAccounting, listener.delegateFailureAndWrap((l, unused) -> {
+            long ingestTookInMillis = TimeUnit.NANOSECONDS.toMillis(relativeTimeNanos() - ingestStartTimeInNanos);
+            BulkRequest bulkRequest = bulkRequestModifier.getBulkRequest();
+            final ActionListener<BulkResponse> wrapped = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
+            final ActionListener<BulkResponse> actionListener;
+            if (batchWriter != null && batchWriter.attach(bulkRequest) && bulkRequest != original) {
+                // The batches are released with the request that came in, which this one is a copy of, made before it had any.
+                actionListener = ActionListener.runBefore(wrapped, bulkRequest::releasePreBuiltBatches);
+            } else {
+                actionListener = wrapped;
+            }
+            if (bulkRequest.requests().isEmpty()) {
+                // at this stage, the transport bulk action can't deal with a bulk request with no requests,
+                // so we stop and send an empty response back to the client.
+                // (this will happen if pre-processing all items in the bulk failed)
+                actionListener.onResponse(new BulkResponse(new BulkItemResponse[0], 0));
+            } else {
+                ActionRunnable<BulkResponse> runnable = new ActionRunnable<>(actionListener) {
+                    @Override
+                    protected void doRun() throws IOException {
+                        applyPipelinesAndDoInternalExecute(task, bulkRequest, executor, actionListener, true, expansionAccounting);
                     }
-                }
 
-            }))
-        );
+                    @Override
+                    public boolean isForceExecution() {
+                        // If we fork back to a coordination thread we **not** should fail, because tp queue is full.
+                        // (Otherwise the work done during ingest will be lost)
+                        // It is okay to force execution here. Throttling of write requests happens prior to
+                        // ingest when a node receives a bulk request.
+                        return true;
+                    }
+                };
+                // If a processor went async and returned a response on a different thread then
+                // before we continue the bulk request we should fork back on a coordination thread. Otherwise it is fine to perform
+                // coordination steps on the write thread
+                if (originalThread == Thread.currentThread()) {
+                    runnable.run();
+                } else {
+                    executor.execute(runnable);
+                }
+            }
+
+        }));
+        if (batchWriter == null) {
+            getIngestService(original).executeBulkRequest(
+                metadata.id(),
+                original.numberOfActions(),
+                () -> bulkRequestModifier,
+                bulkRequestModifier::markItemAsDropped,
+                (indexName) -> resolveFailureStore(indexName, metadata, threadPool.absoluteTimeInMillis()),
+                bulkRequestModifier::markItemForFailureStore,
+                bulkRequestModifier::markItemAsFailed,
+                expansionAccounting,
+                ingestListener
+            );
+        } else {
+            getIngestService(original).executeBulkRequest(
+                metadata.id(),
+                original.numberOfActions(),
+                () -> bulkRequestModifier,
+                bulkRequestModifier::markItemAsDropped,
+                (indexName) -> resolveFailureStore(indexName, metadata, threadPool.absoluteTimeInMillis()),
+                bulkRequestModifier::markItemForFailureStore,
+                bulkRequestModifier::markItemAsFailed,
+                expansionAccounting,
+                batchWriter,
+                ingestListener
+            );
+        }
+    }
+
+    /**
+     * SPIKE. Returns the writer that encodes the documents of {@code bulkRequest} into batches as their ingest pipelines
+     * finish, or {@code null} to have them serialized.
+     */
+    @Nullable
+    protected IngestBatchSourceWriter newIngestBatchSourceWriter(BulkRequest bulkRequest, ProjectMetadata project) {
+        return null;
     }
 
     /**
