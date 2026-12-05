@@ -1114,6 +1114,38 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final IngestMemoryAccountant memoryAccountant,
         final ActionListener<Void> listener
     ) {
+        executeBulkRequest(
+            projectId,
+            numberOfActionRequests,
+            actionRequests,
+            onDropped,
+            resolveFailureStore,
+            onStoreFailure,
+            onFailure,
+            memoryAccountant,
+            IngestedSourceWriter.SERIALIZE,
+            listener
+        );
+    }
+
+    /**
+     * As {@link #executeBulkRequest(ProjectId, int, Iterable, IntConsumer, Function, TriConsumer, TriConsumer, IngestMemoryAccountant,
+     * ActionListener)}, with a say in the form that the source of a document takes once its pipelines have finished.
+     *
+     * @param sourceWriter Puts the source that the pipelines left of a document back on its request.
+     */
+    public void executeBulkRequest(
+        final ProjectId projectId,
+        final int numberOfActionRequests,
+        final Iterable<DocWriteRequest<?>> actionRequests,
+        final IntConsumer onDropped,
+        final Function<String, Boolean> resolveFailureStore,
+        final TriConsumer<Integer, String, Exception> onStoreFailure,
+        final TriConsumer<Integer, Exception, IndexDocFailureStoreStatus> onFailure,
+        final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
+        final ActionListener<Void> listener
+    ) {
         assert numberOfActionRequests > 0 : "numberOfActionRequests must be greater than 0 but was [" + numberOfActionRequests + "]";
 
         // Adapt handler to ensure node features during ingest logic
@@ -1219,6 +1251,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                             ingestDocument,
                             adaptedResolveFailureStore,
                             memoryAccountant,
+                            sourceWriter,
                             documentListener
                         );
                         assert actionRequest.index() != null;
@@ -1340,6 +1373,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final IngestDocument ingestDocument,
         final Function<String, Boolean> resolveFailureStore,
         final IngestMemoryAccountant memoryAccountant,
+        final IngestedSourceWriter sourceWriter,
         final ActionListener<IngestPipelinesExecutionResult> listener
     ) {
         assert pipelines.hasNext();
@@ -1531,7 +1565,15 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                 }
 
                 if (newPipelines.hasNext()) {
-                    executePipelines(newPipelines, indexRequest, ingestDocument, resolveFailureStore, memoryAccountant, listener);
+                    executePipelines(
+                        newPipelines,
+                        indexRequest,
+                        ingestDocument,
+                        resolveFailureStore,
+                        memoryAccountant,
+                        sourceWriter,
+                        listener
+                    );
                 } else {
                     /*
                      * At this point, all pipelines have been executed, and we are about to overwrite ingestDocument with the results.
@@ -1541,7 +1583,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     final XContentType originalContentType = indexRequest.getContentType();
                     final long originalSourceLength = indexRequest.indexSource().byteLength();
                     try {
-                        updateIndexRequestSource(indexRequest, ingestDocument);
+                        updateIndexRequestSource(indexRequest, ingestDocument, sourceWriter);
                     } catch (Exception ex) {
                         // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
                         // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
@@ -1707,14 +1749,22 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
     }
 
     /**
-     * Updates an index request based on the source of an ingest document, guarding against self-references if necessary.
+     * Updates an index request based on the source of an ingest document, in the form that the writer gives it.
      */
-    private static void updateIndexRequestSource(final IndexRequest request, final IngestDocument document) {
+    private static void updateIndexRequestSource(
+        final IndexRequest request,
+        final IngestDocument document,
+        final IngestedSourceWriter sourceWriter
+    ) {
         boolean ensureNoSelfReferences = document.doNoSelfReferencesCheck();
         // we already check for self references elsewhere (and clear the bit), so this should always be false,
         // keeping the check and assert as a guard against extraordinarily surprising circumstances
         assert ensureNoSelfReferences == false;
-        request.source(document.getSource(), request.getContentType(), ensureNoSelfReferences);
+        if (ensureNoSelfReferences) {
+            // whatever the writer does with the source, it is promised one without self references
+            document.ensureNoSelfReferences();
+        }
+        sourceWriter.write(request, document.getSource());
     }
 
     /**
