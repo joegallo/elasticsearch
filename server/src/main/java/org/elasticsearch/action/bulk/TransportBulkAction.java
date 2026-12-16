@@ -907,6 +907,17 @@ public class TransportBulkAction extends TransportAbstractBulkAction {
         ).run();
     }
 
+    @Override
+    IngestBatchSourceWriter newIngestBatchSourceWriter(BulkRequest bulkRequest, ProjectMetadata project) {
+        return IngestBatchSourceWriter.create(
+            bulkRequest,
+            project,
+            ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
+            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
+            bytesRefRecycler
+        );
+    }
+
     /**
      * See {@link #resolveFailureStore(String, ProjectMetadata, long)}
      */

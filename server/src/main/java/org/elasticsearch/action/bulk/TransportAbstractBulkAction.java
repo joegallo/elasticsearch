@@ -37,6 +37,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Assertions;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -46,6 +47,7 @@ import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.ingest.IngestMemoryAccountant;
 import org.elasticsearch.ingest.IngestService;
+import org.elasticsearch.ingest.IngestedSourceWriter;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -378,8 +380,13 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
         Executor executor,
         ProjectMetadata metadata,
         IngestExpansionAccounting expansionAccounting,
-        ActionListener<BulkResponse> listener
+        ActionListener<BulkResponse> originalListener
     ) {
+        // encodes the documents into batches as their pipelines finish, when the bulk can end up as one of only rows
+        final IngestBatchSourceWriter batchWriter = newIngestBatchSourceWriter(original, metadata);
+        final ActionListener<BulkResponse> listener = batchWriter == null
+            ? originalListener
+            : ActionListener.runBefore(originalListener, batchWriter::close);
         final long ingestStartTimeInNanos = relativeTimeNanos();
         final BulkRequestModifier bulkRequestModifier = new BulkRequestModifier(original);
         final Thread originalThread = Thread.currentThread();
@@ -390,7 +397,14 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
         final ActionListener<Void> ingestListener = ActionListener.notifyOnce(listener.delegateFailureAndWrap((l, unused) -> {
             long ingestTookInMillis = TimeUnit.NANOSECONDS.toMillis(relativeTimeNanos() - ingestStartTimeInNanos);
             BulkRequest bulkRequest = bulkRequestModifier.getBulkRequest();
-            ActionListener<BulkResponse> actionListener = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
+            final ActionListener<BulkResponse> wrapped = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
+            final ActionListener<BulkResponse> actionListener;
+            if (batchWriter != null && batchWriter.attach(bulkRequest) && bulkRequest != original) {
+                // The batches are released with the request that came in, which this one is a copy of, made before it had any.
+                actionListener = ActionListener.runBefore(wrapped, bulkRequest::releasePreBuiltBatches);
+            } else {
+                actionListener = wrapped;
+            }
             if (bulkRequest.requests().isEmpty()) {
                 // at this stage, the transport bulk action can't deal with a bulk request with no requests,
                 // so we stop and send an empty response back to the client.
@@ -441,8 +455,18 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
             bulkRequestModifier::markItemForFailureStore,
             bulkRequestModifier::markItemAsFailed,
             expansionAccounting,
+            batchWriter == null ? IngestedSourceWriter.SERIALIZE : batchWriter,
             releasingIngestListener
         );
+    }
+
+    /**
+     * Returns the writer that encodes the documents of {@code bulkRequest} into batches as their ingest pipelines
+     * finish, or {@code null} to have them serialized.
+     */
+    @Nullable
+    IngestBatchSourceWriter newIngestBatchSourceWriter(BulkRequest bulkRequest, ProjectMetadata project) {
+        return null;
     }
 
     /**

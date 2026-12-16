@@ -9,6 +9,9 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.indices.create.CreateIndexRequest;
@@ -43,6 +46,8 @@ import org.elasticsearch.cluster.project.ProjectStateRegistry;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.TriConsumer;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -60,9 +65,11 @@ import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.ingest.IngestMemoryAccountant;
 import org.elasticsearch.ingest.IngestService;
+import org.elasticsearch.ingest.IngestedSourceWriter;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.junit.Before;
@@ -87,7 +94,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -108,6 +118,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
     private static final String WITH_DEFAULT_PIPELINE = "index_with_default_pipeline";
     private static final String WITH_DEFAULT_PIPELINE_ALIAS = "alias_for_index_with_default_pipeline";
     private static final String WITH_FAILURE_STORE_ENABLED = "data-stream-failure-store-enabled";
+    private static final String WITH_BATCH_INDEXING = "index_with_batch_indexing";
 
     private static final Settings SETTINGS = Settings.builder().put(AutoCreateIndex.AUTO_CREATE_INDEX_SETTING.getKey(), true).build();
 
@@ -135,6 +146,8 @@ public class TransportBulkActionIngestTests extends ESTestCase {
     @Captor
     ArgumentCaptor<IngestMemoryAccountant> memoryAccountant;
     @Captor
+    ArgumentCaptor<IngestedSourceWriter> sourceWriter;
+    @Captor
     ArgumentCaptor<ActionListener<Void>> listener;
     @Captor
     ArgumentCaptor<TransportResponseHandler<BulkResponse>> remoteResponseHandler;
@@ -157,6 +170,33 @@ public class TransportBulkActionIngestTests extends ESTestCase {
     DiscoveryNodes nodes;
     DiscoveryNode remoteNode1;
     DiscoveryNode remoteNode2;
+
+    /** Set for the bulk action to be refused the pages that it asks for, as a batch is when it has a string to copy. */
+    final AtomicBoolean outOfPages = new AtomicBoolean();
+
+    /** As {@link BigArrays#NON_RECYCLING_INSTANCE}, with pages that a test can have run out. */
+    private BigArrays pagesThatMayRunOut() {
+        final Recycler<BytesRef> recycler = new Recycler<>() {
+            @Override
+            public V<BytesRef> obtain() {
+                if (outOfPages.get()) {
+                    throw new IllegalStateException("out of pages");
+                }
+                return BytesRefRecycler.NON_RECYCLING_INSTANCE.obtain();
+            }
+
+            @Override
+            public int pageSize() {
+                return BytesRefRecycler.NON_RECYCLING_INSTANCE.pageSize();
+            }
+        };
+        return new BigArrays(null, null, CircuitBreaker.REQUEST) {
+            @Override
+            public Recycler<BytesRef> bytesRefRecycler() {
+                return recycler;
+            }
+        };
+    }
 
     /** A subclass of the real bulk action to allow skipping real bulk indexing, and marking when it would have happened. */
     class TestTransportBulkAction extends TransportBulkAction {
@@ -191,7 +231,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
                 },
                 new TimeSeriesEligibleWriteWindowLocator(),
                 DataStreamLifecycleSettings.create(ClusterSettings.createBuiltInClusterSettings()),
-                BigArrays.NON_RECYCLING_INSTANCE
+                pagesThatMayRunOut()
             );
         }
 
@@ -335,6 +375,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         when(nodes.getIngestNodes()).thenReturn(ingestNodes);
         ClusterState state = mock(ClusterState.class);
         when(state.getNodes()).thenReturn(nodes);
+        when(state.getMinTransportVersion()).thenReturn(TransportVersion.current());
         when(state.projectState(any(ProjectId.class))).thenCallRealMethod();
         mockFeatureService = mock(FeatureService.class);
         when(mockFeatureService.clusterHasFeature(any(), any())).thenReturn(true);
@@ -347,6 +388,12 @@ public class TransportBulkActionIngestTests extends ESTestCase {
                         .putAlias(AliasMetadata.builder(WITH_DEFAULT_PIPELINE_ALIAS).build())
                         .numberOfShards(1)
                         .numberOfReplicas(1)
+                        .build(),
+                    WITH_BATCH_INDEXING,
+                    IndexMetadata.builder(WITH_BATCH_INDEXING)
+                        .settings(settings(IndexVersion.current()).put(IndexSettings.BATCH_INDEXING.getKey(), true).build())
+                        .numberOfShards(1)
+                        .numberOfReplicas(0)
                         .build(),
                     ".system",
                     IndexMetadata.builder(".system")
@@ -388,6 +435,132 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         action = new TestTransportBulkAction();
         singleItemBulkWriteAction = new TestSingleItemBulkWriteAction(action);
         reset(transportService); // call on construction of action
+    }
+
+    /**
+     * The ingest service may fail a bulk while documents are still in their pipelines, and says that it is done once the
+     * last of them is through. A document that was encoded into a batch before the failure has lost its row by then, and its
+     * request holds the source that it came with: the bulk must not go on to index that as if its pipelines had not run.
+     */
+    public void testBulkThatFailedWithEncodedDocumentsIsNotExecuted() throws Exception {
+        assumeTrue("batch indexing requires snapshot builds", Build.current().isSnapshot());
+        Exception exception = new Exception("fake exception");
+        BulkRequest bulkRequest = new BulkRequest();
+        IndexRequest early = new IndexRequest(WITH_BATCH_INDEXING).id("early").source(Map.of("original", true)).setPipeline("testpipeline");
+        IndexRequest late = new IndexRequest(WITH_BATCH_INDEXING).id("late").source(Map.of("original", true)).setPipeline("testpipeline");
+        bulkRequest.add(early);
+        bulkRequest.add(late);
+
+        List<Exception> failures = new ArrayList<>();
+        ActionTestUtils.execute(action, null, bulkRequest, ActionListener.wrap(response -> fail("the bulk failed"), failures::add));
+        verify(ingestService).executeBulkRequest(
+            eq(projectId),
+            eq(bulkRequest.numberOfActions()),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            sourceWriter.capture(),
+            listener.capture()
+        );
+
+        // the first document is through its pipelines and is encoded, which leaves its request as it was
+        sourceWriter.getValue().write(early, Map.of("original", true, "processed", true));
+        assertEquals(Map.of("original", true), early.sourceAsMap());
+        // the bulk fails with the second document still in its pipelines
+        listener.getValue().onFailure(exception);
+        assertEquals(List.of(exception), failures);
+        // and the second document finishes, which is the last of them
+        sourceWriter.getValue().write(late, Map.of("original", true, "processed", true));
+        // as the ingest service leaves the requests of documents that are through their pipelines
+        early.setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        late.setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        listener.getValue().onResponse(null);
+
+        assertFalse("indexed a document as it was before its pipelines ran", action.isExecuted);
+    }
+
+    /**
+     * A batch that fails as it takes the row of a document may hold part of the row, and what it gives for the documents
+     * around that one cannot be trusted. The document fails, and when the last one is through its pipelines so does the
+     * bulk, which is not executed: there is nothing to index its documents from.
+     */
+    public void testBulkWhoseBatchFailedAsItTookADocumentFails() throws Exception {
+        assumeTrue("batch indexing requires snapshot builds", Build.current().isSnapshot());
+        BulkRequest bulkRequest = new BulkRequest();
+        IndexRequest before = new IndexRequest(WITH_BATCH_INDEXING).id("before").source(Map.of("a", 1)).setPipeline("testpipeline");
+        IndexRequest culprit = new IndexRequest(WITH_BATCH_INDEXING).id("culprit").source(Map.of("a", 2)).setPipeline("testpipeline");
+        bulkRequest.add(before);
+        bulkRequest.add(culprit);
+
+        List<Exception> failures = new ArrayList<>();
+        ActionTestUtils.execute(action, null, bulkRequest, ActionListener.wrap(response -> fail("the bulk failed"), failures::add));
+        verify(ingestService).executeBulkRequest(
+            eq(projectId),
+            eq(bulkRequest.numberOfActions()),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            sourceWriter.capture(),
+            listener.capture()
+        );
+
+        sourceWriter.getValue().write(before, Map.of("s", "one"));
+        outOfPages.set(true);
+        // a string that does not fit in the page that the column has
+        Map<String, Object> source = Map.of("s", "x".repeat(BytesRefRecycler.NON_RECYCLING_INSTANCE.pageSize() * 3));
+        Exception failure = expectThrows(IllegalStateException.class, () -> sourceWriter.getValue().write(culprit, source));
+        outOfPages.set(false);
+        assertThat(failures, empty());
+        // as the ingest service leaves the requests of documents that are through their pipelines
+        before.setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        culprit.setPipeline(IngestService.NOOP_PIPELINE_NAME);
+        listener.getValue().onResponse(null);
+
+        assertThat(failures, hasSize(1));
+        assertThat(failures.get(0), instanceOf(IllegalStateException.class));
+        assertSame(failure, failures.get(0).getCause());
+        assertFalse("indexed documents from a batch that failed as it took one", action.isExecuted);
+    }
+
+    /**
+     * A bulk whose items all run a pipeline is given a writer that encodes them into batches, and one that also has an
+     * item that does not is given the writer that serializes: a bulk has batches for all of its items or for none.
+     */
+    public void testOnlyABulkOfPipelinedDocumentsGetsTheBatchWriter() throws Exception {
+        assumeTrue("batch indexing requires snapshot builds", Build.current().isSnapshot());
+        boolean everyItemRunsAPipeline = randomBoolean();
+        BulkRequest bulkRequest = new BulkRequest();
+        bulkRequest.add(new IndexRequest(WITH_BATCH_INDEXING).id("1").source(Map.of("a", 1)).setPipeline("testpipeline"));
+        IndexRequest second = new IndexRequest(WITH_BATCH_INDEXING).id("2").source(Map.of("a", 2));
+        if (everyItemRunsAPipeline) {
+            second.setPipeline("testpipeline");
+        }
+        bulkRequest.add(second);
+
+        ActionTestUtils.execute(action, null, bulkRequest, ActionTestUtils.assertNoFailureListener(response -> {}));
+        verify(ingestService).executeBulkRequest(
+            eq(projectId),
+            eq(bulkRequest.numberOfActions()),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            sourceWriter.capture(),
+            listener.capture()
+        );
+        if (everyItemRunsAPipeline) {
+            assertThat(sourceWriter.getValue(), instanceOf(IngestBatchSourceWriter.class));
+        } else {
+            assertThat(sourceWriter.getValue(), sameInstance(IngestedSourceWriter.SERIALIZE));
+        }
     }
 
     public void testIngestSkipped() throws Exception {
@@ -448,6 +621,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             redirectHandler.capture(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
         // the ingest service may fail the bulk, which passes through to the listener
@@ -505,6 +679,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
         // the ingest service may fail the bulk, which passes through to the listener
@@ -560,6 +735,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
         // the ingest service may fail the bulk, which passes through to the listener
@@ -601,6 +777,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             any(),
             memoryAccountant.capture(),
+            any(),
             listener.capture()
         );
         return memoryAccountant.getValue();
@@ -756,7 +933,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         ActionTestUtils.execute(action, null, bulkRequest, listener);
 
         // should not have executed ingest locally
-        verify(ingestService, never()).executeBulkRequest(eq(projectId), anyInt(), any(), any(), any(), any(), any(), any(), any());
+        verify(ingestService, never()).executeBulkRequest(eq(projectId), anyInt(), any(), any(), any(), any(), any(), any(), any(), any());
         // but instead should have sent to a remote node with the transport service
         ArgumentCaptor<DiscoveryNode> node = ArgumentCaptor.forClass(DiscoveryNode.class);
         verify(transportService).sendRequest(node.capture(), eq(TransportBulkAction.NAME), any(), remoteResponseHandler.capture());
@@ -796,7 +973,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
         ActionTestUtils.execute(singleItemBulkWriteAction, null, indexRequest, listener);
 
         // should not have executed ingest locally
-        verify(ingestService, never()).executeBulkRequest(eq(projectId), anyInt(), any(), any(), any(), any(), any(), any(), any());
+        verify(ingestService, never()).executeBulkRequest(eq(projectId), anyInt(), any(), any(), any(), any(), any(), any(), any(), any());
         // but instead should have sent to a remote node with the transport service
         ArgumentCaptor<DiscoveryNode> node = ArgumentCaptor.forClass(DiscoveryNode.class);
         verify(transportService).sendRequest(node.capture(), eq(TransportBulkAction.NAME), any(), remoteResponseHandler.capture());
@@ -861,6 +1038,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
         assertEquals("default_pipeline", firstUpsert.getPipeline());
@@ -908,6 +1086,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             any(),
             failureHandler.capture(),
+            any(),
             any(),
             listener.capture()
         );
@@ -965,6 +1144,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             any(),
             failureHandler.capture(),
+            any(),
             any(),
             listener.capture()
         );
@@ -1066,6 +1246,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
     }
@@ -1107,6 +1288,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             failureHandler.capture(),
             any(),
+            any(),
             listener.capture()
         );
     }
@@ -1136,6 +1318,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             any(),
             failureHandler.capture(),
+            any(),
             any(),
             listener.capture()
         );
@@ -1176,6 +1359,7 @@ public class TransportBulkActionIngestTests extends ESTestCase {
             any(),
             any(),
             failureHandler.capture(),
+            any(),
             any(),
             listener.capture()
         );
