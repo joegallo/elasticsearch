@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.Build;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
@@ -22,6 +23,8 @@ import org.elasticsearch.plugins.IngestPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xcontent.XContentType;
 import org.junit.ClassRule;
 import org.junit.rules.TestRule;
@@ -46,6 +49,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResp
  * documents that end up indexed, and what they hold, are the same for both, whatever form the bulk takes on its way to
  * the shards.
  */
+@TestLogging(value = "org.elasticsearch.action.bulk.IngestBatchSourceWriter:DEBUG", reason = "tells which form a bulk took")
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 2)
 public class PipelinedBulkBatchParityIT extends ESIntegTestCase {
 
@@ -185,7 +189,19 @@ public class PipelinedBulkBatchParityIT extends ESIntegTestCase {
         for (boolean batchIndexing : new boolean[] { true, false }) {
             String index = "plain" + suffix(batchIndexing);
             createIndex(index, batchIndexing);
-            bulkWithoutFailures(bulk(index, "enrich", 50));
+            // the documents for the index that takes batches reach it as rows that were encoded as their pipelines finished
+            MockLog.assertThatLogger(
+                () -> bulkWithoutFailures(bulk(index, "enrich", 50)),
+                IngestBatchSourceWriter.class,
+                batchIndexing
+                    ? new MockLog.SeenEventExpectation(
+                        "attached",
+                        IngestBatchSourceWriter.class.getName(),
+                        Level.DEBUG,
+                        "attached [50] rows in [1] batches after ingest"
+                    )
+                    : new MockLog.UnseenEventExpectation("attached", IngestBatchSourceWriter.class.getName(), Level.DEBUG, "attached *")
+            );
             assertDocs(index, IntStream.range(0, 50).boxed().toList());
         }
     }
